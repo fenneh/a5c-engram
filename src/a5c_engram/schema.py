@@ -103,6 +103,25 @@ class Memory:
         return cls(**d)
 
 
+@dataclass(frozen=True)
+class RecallWeights:
+    """Optional rescoring blend for Profile.recall.
+
+    final = similarity * sim + importance * imp + recency * decay
+
+    where sim is the fused retrieval score normalised to [0, 1] within the
+    candidate set, imp is the memory's `extra["importance"]` (0.0 when
+    absent), and decay = exp(-age_days / half_life_days).
+
+    The default is similarity-only, which preserves the plain RRF ordering.
+    """
+
+    similarity: float = 1.0
+    importance: float = 0.0
+    recency: float = 0.0
+    half_life_days: float = 30.0
+
+
 @dataclass
 class RecallHit:
     """One memory + its retrieval provenance.

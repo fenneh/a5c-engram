@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from a5c_engram.schema import Memory, RecallHit
+import math
+import time
+
+from a5c_engram.schema import Memory, RecallHit, RecallWeights
 
 # Channel weight defaults — fact_key matches dominate because they are exact
 # topic hits, not heuristics. Tuneable.
@@ -62,3 +65,39 @@ def rrf_fuse(
         for i, (mid, s) in enumerate(ranked)
     ]
     return fused, per_channel
+
+
+def rescore_hits(
+    hits: list[RecallHit],
+    weights: RecallWeights,
+    *,
+    now: float | None = None,
+) -> list[RecallHit]:
+    """Re-rank fused hits by a weighted blend of similarity, importance and
+    recency. Similarity is the RRF score normalised to [0, 1] within the
+    candidate set (RRF scores are rank-based, so only relative order is
+    meaningful). Ties keep the original RRF order — with similarity-only
+    weights the ordering is unchanged."""
+    if not hits:
+        return hits
+    now = now if now is not None else time.time()
+    max_score = max(h.score for h in hits) or 1.0
+    scored: list[tuple[float, RecallHit]] = []
+    for h in hits:
+        sim = h.score / max_score
+        imp = float(h.memory.extra.get("importance", 0.0))
+        age_days = max(0.0, (now - h.memory.created_at) / 86400.0)
+        decay = math.exp(-age_days / weights.half_life_days)
+        final = weights.similarity * sim + weights.importance * imp + weights.recency * decay
+        scored.append((final, h))
+    scored.sort(key=lambda t: t[0], reverse=True)
+    return [
+        RecallHit(
+            memory=h.memory,
+            channel=h.channel,
+            rank=i + 1,
+            score=final,
+            channel_count=h.channel_count,
+        )
+        for i, (final, h) in enumerate(scored)
+    ]

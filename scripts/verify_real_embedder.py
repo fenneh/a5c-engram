@@ -57,8 +57,8 @@ def main() -> None:
     # Semantically similar texts should be closer than unrelated ones.
     v_db = emb.embed("SQLite uses WAL for concurrent reads.")
     v_food = emb.embed("Bake the bread at 200C.")
-    sim_close = sum(a * b for a, b in zip(v, v_db))
-    sim_far = sum(a * b for a, b in zip(v, v_food))
+    sim_close = sum(a * b for a, b in zip(v, v_db, strict=True))
+    sim_far = sum(a * b for a, b in zip(v, v_food, strict=True))
     assert_true(
         sim_close > sim_far,
         f"semantic-near > semantic-far (close={sim_close:.3f}, far={sim_far:.3f})",

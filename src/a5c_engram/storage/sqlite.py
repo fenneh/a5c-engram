@@ -156,7 +156,8 @@ class SqliteStorage:
                     f"{stored_dim}-dim vectors but this storage was opened "
                     f"with dim={self.dim}. You probably switched embedding "
                     "models. Either reopen with the original embedder, or "
-                    "point the new embedder at a fresh db and re-ingest."
+                    "migrate to a fresh db with the new one: "
+                    f"python -m a5c_engram.migrate {self.path} <new.db>"
                 )
             conn.execute(
                 f"CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0("
@@ -493,35 +494,45 @@ class SqliteStorage:
     # ---- ingest log -----------------------------------------------
     def list_sessions(self, profile: str) -> list[dict]:
         conn = self._connect()
+        # Single query — one memory-count subquery joined on session_id
+        # instead of a COUNT(*) per session. NULL session_ids don't join,
+        # so they get memory_count 0, same as the old per-row lookup.
         rows = conn.execute(
             """
-            SELECT session_id,
-                   COUNT(*) AS message_count,
-                   MIN(ts) AS first_ts,
-                   MAX(ts) AS last_ts
-            FROM messages
-            WHERE profile = ?
-            GROUP BY session_id
-            ORDER BY last_ts DESC
+            SELECT s.session_id,
+                   s.message_count,
+                   s.first_ts,
+                   s.last_ts,
+                   COALESCE(mc.memory_count, 0) AS memory_count
+            FROM (
+                SELECT session_id,
+                       COUNT(*) AS message_count,
+                       MIN(ts) AS first_ts,
+                       MAX(ts) AS last_ts
+                FROM messages
+                WHERE profile = ?
+                GROUP BY session_id
+            ) s
+            LEFT JOIN (
+                SELECT source_session_id, COUNT(*) AS memory_count
+                FROM memories
+                WHERE profile = ?
+                GROUP BY source_session_id
+            ) mc ON mc.source_session_id = s.session_id
+            ORDER BY s.last_ts DESC
             """,
-            (profile,),
+            (profile, profile),
         ).fetchall()
-        out = []
-        for r in rows:
-            mem_count = conn.execute(
-                "SELECT COUNT(*) FROM memories WHERE profile=? AND source_session_id=?",
-                (profile, r["session_id"]),
-            ).fetchone()[0]
-            out.append(
-                {
-                    "session_id": r["session_id"],
-                    "message_count": r["message_count"],
-                    "first_ts": r["first_ts"],
-                    "last_ts": r["last_ts"],
-                    "memory_count": mem_count,
-                }
-            )
-        return out
+        return [
+            {
+                "session_id": r["session_id"],
+                "message_count": r["message_count"],
+                "first_ts": r["first_ts"],
+                "last_ts": r["last_ts"],
+                "memory_count": r["memory_count"],
+            }
+            for r in rows
+        ]
 
     def memories_for_session(self, profile: str, session_id: str) -> list[Memory]:
         conn = self._connect()

@@ -15,8 +15,8 @@ from a5c_engram.extract.llm import llm_extract
 from a5c_engram.extract.verify import verify_candidate
 from a5c_engram.llm.base import ExtractionCandidate, LLMAdapter
 from a5c_engram.llm.fake import FakeLLM
-from a5c_engram.retrieve.fuse import rrf_fuse
-from a5c_engram.schema import Memory, MemoryType, Message, RecallResult
+from a5c_engram.retrieve.fuse import rescore_hits, rrf_fuse
+from a5c_engram.schema import Memory, MemoryType, Message, RecallResult, RecallWeights
 from a5c_engram.storage.base import StorageAdapter
 from a5c_engram.storage.sqlite import SqliteStorage
 
@@ -173,12 +173,18 @@ class Profile:
         k: int = 10,
         use_hyde: bool = True,
         synthesise: bool = False,
+        weights: RecallWeights | None = None,
     ) -> RecallResult:
         """Six-channel retrieval with RRF fusion. The temporal channel only
         activates when the query contains a natural-language time phrase
         (yesterday, last week, last 24 hours, etc.) and bypasses the LLM
         HyDE call when it does — we already know the answer is a time
-        window."""
+        window.
+
+        `weights` optionally re-ranks the fused hits by a blend of
+        similarity, importance (`extra["importance"]`) and recency decay —
+        see RecallWeights. Omitted (or left at the similarity-only default)
+        the ordering is plain RRF, as before."""
         by_channel: dict[str, list[Memory]] = {}
 
         # Channel 1: FTS
@@ -220,6 +226,8 @@ class Profile:
             by_channel["hyde"] = []
 
         fused, per_channel = rrf_fuse(by_channel, top_n=k)
+        if weights is not None:
+            fused = rescore_hits(fused, weights)
 
         synthesis = None
         if synthesise and self.llm is not None and fused:

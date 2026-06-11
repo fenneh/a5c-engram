@@ -50,3 +50,40 @@ def test_list_sessions_ordered_by_recent(profile):
     # Most recent first.
     assert sessions[0]["session_id"] in {"new", "old"}
     assert sessions[0]["last_ts"] >= sessions[-1]["last_ts"]
+
+
+def test_list_sessions_memory_counts_exact(profile):
+    # Two sessions with different extracted-memory counts, plus direct
+    # remember() writes attributed to a session.
+    profile.ingest(
+        [{"role": "user", "content": "Always lint before pushing."}],
+        session_id="a",
+        use_llm=False,
+    )
+    profile.remember("the registry is self-hosted", session_id="a")
+    profile.remember("builds are reproducible", session_id="a")
+    profile.ingest(
+        [{"role": "user", "content": "nothing extractable here"}],
+        session_id="b",
+        use_llm=False,
+    )
+    # A memory with no session must not be counted anywhere.
+    profile.remember("orphan note")
+
+    sessions = {s["session_id"]: s for s in profile.storage.list_sessions("test")}
+    mems_a = profile.storage.memories_for_session("test", "a")
+    assert sessions["a"]["memory_count"] == len(mems_a)
+    assert sessions["a"]["memory_count"] >= 3
+    assert sessions["b"]["memory_count"] == 0
+    assert sessions["a"]["message_count"] == 1
+    assert sessions["b"]["message_count"] == 1
+
+
+def test_list_sessions_null_session_has_zero_memory_count(profile):
+    profile.ingest([{"role": "user", "content": "no session attached"}], use_llm=False)
+    profile.remember("untracked fact")
+    sessions = {s["session_id"]: s for s in profile.storage.list_sessions("test")}
+    assert None in sessions
+    # NULL session ids never join to memories — same as the old per-row query.
+    assert sessions[None]["memory_count"] == 0
+    assert sessions[None]["message_count"] == 1
