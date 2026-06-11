@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from typing import Any
 
@@ -33,6 +34,8 @@ class RememberBody(BaseModel):
     type: str = "fact"
     topic: str | None = None
     session_id: str | None = None
+    expires_at: float | None = None
+    extra: dict[str, Any] | None = None
 
 
 class RecallBody(BaseModel):
@@ -61,7 +64,14 @@ def api_ingest(name: str, body: IngestBody):
 def api_remember(name: str, body: RememberBody):
     p = _get(name)
     try:
-        m = p.remember(body.content, type=body.type, topic=body.topic, session_id=body.session_id)
+        m = p.remember(
+            body.content,
+            type=body.type,
+            topic=body.topic,
+            session_id=body.session_id,
+            expires_at=body.expires_at,
+            extra=body.extra,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return m.to_dict()
@@ -104,12 +114,29 @@ def api_list(
     name: str,
     type: str | None = None,
     topic: str | None = None,
+    extra: str | None = None,
+    include_expired: bool = False,
     limit: int = 100,
     offset: int = 0,
 ):
     p = _get(name)
     t = MemoryType(type) if type else None
-    mems = p.list(type=t, topic=topic, limit=limit, offset=offset)
+    extra_filter = None
+    if extra:
+        try:
+            extra_filter = json.loads(extra)
+        except json.JSONDecodeError as e:
+            raise HTTPException(status_code=400, detail=f"extra must be a JSON object: {e}") from e
+        if not isinstance(extra_filter, dict):
+            raise HTTPException(status_code=400, detail="extra must be a JSON object")
+    mems = p.list(
+        type=t,
+        topic=topic,
+        extra_filter=extra_filter,
+        include_expired=include_expired,
+        limit=limit,
+        offset=offset,
+    )
     return [m.to_dict() for m in mems]
 
 

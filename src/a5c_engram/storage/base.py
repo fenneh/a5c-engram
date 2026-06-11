@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Any, Protocol
 
 from a5c_engram.schema import Memory, MemoryType, Message
 
@@ -26,11 +26,16 @@ class StorageAdapter(Protocol):
         *,
         type: MemoryType | None = None,
         topic: str | None = None,
+        extra_filter: dict[str, Any] | None = None,
+        include_expired: bool = False,
         limit: int = 100,
         offset: int = 0,
     ) -> list[Memory]: ...
 
     def forget(self, mem_id: str) -> bool: ...
+
+    def prune_expired(self, profile: str, *, now: float | None = None) -> int:
+        """Delete memories whose expires_at has passed. Return the count."""
 
     # ---- retrieval channels ----------------------------------------
     def search_fts(self, profile: str, query: str, k: int = 10) -> list[Memory]: ...

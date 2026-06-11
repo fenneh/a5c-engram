@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import struct
 import threading
@@ -120,6 +121,11 @@ class SqliteStorage:
         # 5-second busy timeout so concurrent writers under WAL queue
         # briefly rather than failing with SQLITE_BUSY.
         conn.execute("PRAGMA busy_timeout=5000")
+        # INSERT OR REPLACE only fires delete triggers when recursive
+        # triggers are on. Without this, replacing a memory row leaves the
+        # old FTS entry behind — the index drifts from the content table
+        # and stale tokens can later attach to a reused rowid.
+        conn.execute("PRAGMA recursive_triggers=ON")
         if sqlite_vec is not None:
             try:
                 conn.enable_load_extension(True)
@@ -143,6 +149,15 @@ class SqliteStorage:
         conn = self._connect()
         conn.executescript(SCHEMA)
         if self._vec_available:
+            stored_dim = self._stored_vec_dim(conn)
+            if stored_dim is not None and stored_dim != self.dim:
+                raise ValueError(
+                    f"embedding dimension mismatch: {self.path} stores "
+                    f"{stored_dim}-dim vectors but this storage was opened "
+                    f"with dim={self.dim}. You probably switched embedding "
+                    "models. Either reopen with the original embedder, or "
+                    "point the new embedder at a fresh db and re-ingest."
+                )
             conn.execute(
                 f"CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0("
                 f"  memory_id TEXT PRIMARY KEY,"
@@ -150,6 +165,14 @@ class SqliteStorage:
                 f")"
             )
         conn.commit()
+
+    @staticmethod
+    def _stored_vec_dim(conn: sqlite3.Connection) -> int | None:
+        row = conn.execute("SELECT sql FROM sqlite_master WHERE name='memories_vec'").fetchone()
+        if row is None:
+            return None
+        m = re.search(r"float\[(\d+)\]", row["sql"])
+        return int(m.group(1)) if m else None
 
     # ---- profiles --------------------------------------------------
     def list_profiles(self) -> list[dict]:
@@ -195,6 +218,12 @@ class SqliteStorage:
     # ---- memories --------------------------------------------------
     def add_memory(self, mem: Memory) -> None:
         conn = self._connect()
+        self._insert_memory(conn, mem)
+        conn.commit()
+
+    @staticmethod
+    def _insert_memory(conn: sqlite3.Connection, mem: Memory) -> None:
+        """Insert without committing — callers own the transaction."""
         conn.execute(
             """
             INSERT OR REPLACE INTO memories
@@ -219,7 +248,6 @@ class SqliteStorage:
                 json.dumps(mem.extra),
             ),
         )
-        conn.commit()
 
     def get_memory(self, mem_id: str) -> Memory | None:
         conn = self._connect()
@@ -232,9 +260,18 @@ class SqliteStorage:
         *,
         type: MemoryType | None = None,
         topic: str | None = None,
+        extra_filter: dict[str, Any] | None = None,
+        include_expired: bool = False,
         limit: int = 100,
         offset: int = 0,
     ) -> list[Memory]:
+        """List memories, newest first.
+
+        `extra_filter` matches keys in the extra JSON column by equality,
+        e.g. {"source": "import"} → json_extract(extra, '$.source') = 'import'.
+        It scans rows within the profile index, so it's fine for filtering,
+        not for primary lookup at large scale.
+        """
         conn = self._connect()
         q = "SELECT * FROM memories WHERE profile=?"
         args: list[Any] = [profile]
@@ -244,6 +281,13 @@ class SqliteStorage:
         if topic is not None:
             q += " AND fact_key=?"
             args.append(topic)
+        if extra_filter:
+            for key, val in extra_filter.items():
+                q += " AND json_extract(extra, ?) = ?"
+                args += [f"$.{key}", val]
+        if not include_expired:
+            q += " AND (expires_at IS NULL OR expires_at > ?)"
+            args.append(time.time())
         q += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
         args += [limit, offset]
         rows = conn.execute(q, args).fetchall()
@@ -257,31 +301,77 @@ class SqliteStorage:
         conn.commit()
         return cur.rowcount > 0
 
+    def prune_expired(self, profile: str, *, now: float | None = None) -> int:
+        """Delete memories whose expires_at has passed. Returns the count.
+        FTS rows go via the delete trigger; vector rows are removed here."""
+        now = now if now is not None else time.time()
+        conn = self._connect()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM memories "
+                    "WHERE profile=? AND expires_at IS NOT NULL AND expires_at <= ?",
+                    (profile, now),
+                ).fetchall()
+            ]
+            for mid in ids:
+                conn.execute("DELETE FROM memories WHERE id=?", (mid,))
+                if self._vec_available:
+                    conn.execute("DELETE FROM memories_vec WHERE memory_id=?", (mid,))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return len(ids)
+
     # ---- supersession ---------------------------------------------
     def latest_for_factkey(self, profile: str, fact_key: str) -> Memory | None:
         conn = self._connect()
         row = conn.execute(
             "SELECT * FROM memories "
             "WHERE profile=? AND fact_key=? AND superseded_by IS NULL "
+            "AND (expires_at IS NULL OR expires_at > ?) "
             "ORDER BY version DESC LIMIT 1",
-            (profile, fact_key),
+            (profile, fact_key, time.time()),
         ).fetchone()
         return _row_to_memory(row) if row else None
 
     def supersede(self, profile: str, fact_key: str, new_mem: Memory) -> None:
-        prior = self.latest_for_factkey(profile, fact_key)
-        if prior is not None:
-            new_mem.version = prior.version + 1
-            self.add_memory(new_mem)
-            conn = self._connect()
-            conn.execute(
-                "UPDATE memories SET superseded_by=? WHERE id=?",
-                (new_mem.id, prior.id),
-            )
+        # Read-then-write must be one transaction. BEGIN IMMEDIATE takes the
+        # write lock up front so two concurrent supersedes serialise instead
+        # of both reading the same prior and forking the chain into two
+        # heads at the same version.
+        conn = self._connect()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            prior = conn.execute(
+                "SELECT id, version FROM memories "
+                "WHERE profile=? AND fact_key=? AND superseded_by IS NULL "
+                "ORDER BY version DESC LIMIT 1",
+                (profile, fact_key),
+            ).fetchone()
+            if prior is not None and prior["id"] == new_mem.id:
+                # Same deterministic id (identical content) — re-inserting
+                # and marking it superseded would make the row supersede
+                # itself. No-op instead.
+                conn.commit()
+                return
+            if prior is not None:
+                new_mem.version = prior["version"] + 1
+                self._insert_memory(conn, new_mem)
+                conn.execute(
+                    "UPDATE memories SET superseded_by=? WHERE id=?",
+                    (new_mem.id, prior["id"]),
+                )
+            else:
+                new_mem.version = 1
+                self._insert_memory(conn, new_mem)
             conn.commit()
-        else:
-            new_mem.version = 1
-            self.add_memory(new_mem)
+        except BaseException:
+            conn.rollback()
+            raise
 
     def supersession_chain(self, mem_id: str) -> list[Memory]:
         conn = self._connect()
@@ -305,10 +395,11 @@ class SqliteStorage:
             SELECT m.* FROM memories_fts f
             JOIN memories m ON m.rowid = f.rowid
             WHERE memories_fts MATCH ? AND m.profile = ? AND m.superseded_by IS NULL
+              AND (m.expires_at IS NULL OR m.expires_at > ?)
             ORDER BY bm25(memories_fts)
             LIMIT ?
             """,
-            (q, profile, k),
+            (q, profile, time.time(), k),
         ).fetchall()
         return [_row_to_memory(r) for r in rows]
 
@@ -357,9 +448,10 @@ class SqliteStorage:
             JOIN memories m ON m.id = v.memory_id
             WHERE v.embedding MATCH ? AND k = ? AND m.profile = ?
               AND m.superseded_by IS NULL
+              AND (m.expires_at IS NULL OR m.expires_at > ?)
             ORDER BY v.distance
             """,
-            (_f32_blob(embedding), k, profile),
+            (_f32_blob(embedding), k, profile, time.time()),
         ).fetchall()
         return [_row_to_memory(r) for r in rows]
 
@@ -373,10 +465,11 @@ class SqliteStorage:
             WHERE profile = ?
               AND created_at >= ? AND created_at < ?
               AND superseded_by IS NULL
+              AND (expires_at IS NULL OR expires_at > ?)
             ORDER BY created_at DESC
             LIMIT ?
             """,
-            (profile, start_ts, end_ts, k),
+            (profile, start_ts, end_ts, time.time(), k),
         ).fetchall()
         return [_row_to_memory(r) for r in rows]
 
@@ -485,7 +578,3 @@ def _fts_sanitize(q: str) -> str:
     if not toks:
         return ""
     return " OR ".join(f'"{t}"' for t in toks)
-
-
-# Local imports to keep module standalone
-_ = time  # silence pyflakes if unused

@@ -237,16 +237,32 @@ class Profile:
         *,
         type: str | MemoryType | None = None,
         topic: str | None = None,
+        extra_filter: dict[str, Any] | None = None,
+        include_expired: bool = False,
         limit: int = 100,
         offset: int = 0,
     ) -> list[Memory]:
+        """List memories, newest first. `extra_filter` matches keys in the
+        extra dict by equality, e.g. extra_filter={"source": "import"}."""
         t = MemoryType(type) if type is not None else None
         return self.storage.list_memories(
-            self.name, type=t, topic=topic, limit=limit, offset=offset
+            self.name,
+            type=t,
+            topic=topic,
+            extra_filter=extra_filter,
+            include_expired=include_expired,
+            limit=limit,
+            offset=offset,
         )
 
     def forget(self, memory_id: str) -> bool:
         return self.storage.forget(memory_id)
+
+    def prune(self) -> int:
+        """Delete expired memories (expires_at in the past). Returns the
+        count removed. Expired memories already stop appearing in recall
+        and list; prune reclaims the rows."""
+        return self.storage.prune_expired(self.name)
 
     # ------------------------------------------------------------------
     def _commit_candidate(

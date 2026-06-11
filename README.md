@@ -77,6 +77,29 @@ Recall runs six channels in parallel:
 
 Results merge with Reciprocal Rank Fusion. Temporal queries skip HyDE because we already know the answer shape.
 
+## Expiry and pruning
+
+Memories can carry a TTL. Expired ones stop showing up in recall and list; `prune()` deletes them.
+
+```python
+p.remember("session token is in 1password", expires_at=time.time() + 86400)
+# 24h later it no longer appears anywhere
+p.prune()  # delete expired rows, returns the count
+```
+
+There is no automatic decay beyond that. If you want periodic cleanup, call `prune()` on a schedule.
+
+## Filtering by extra fields
+
+`remember()` takes an `extra` dict. `list()` can filter on it (equality on top-level keys, runs in SQL via `json_extract`):
+
+```python
+p.remember("imported note", extra={"source": "wiki"})
+p.list(extra_filter={"source": "wiki"})
+```
+
+Same thing over HTTP: `GET /api/profiles/{name}/memories?extra={"source":"wiki"}`.
+
 ## Embedders
 
 | Embedder | What | Install |
@@ -88,6 +111,8 @@ Results merge with Reciprocal Rank Fusion. Temporal queries skip HyDE because we
 | `FakeEmbedder` | hash-based stub for tests | base install |
 
 Pass `embedder=` to `Profile.open()`, or set `A5C_ENGRAM_EMBEDDER` to pick by name.
+
+Stored vectors are tied to the embedder's dimension. Opening an existing db with a different-dimension embedder raises at open time; re-ingest into a fresh db if you switch models.
 
 LLMs work the same way. `LLMAdapter` has four methods (`extract`, `paraphrase`, `hyde`, `synthesise`). `AnthropicLLM` is included; copy that file to add OpenAI, Ollama, etc.
 

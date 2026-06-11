@@ -1,4 +1,7 @@
+import pytest
+
 from a5c_engram.schema import Memory, MemoryType
+from a5c_engram.storage.sqlite import SqliteStorage
 
 
 def test_add_and_get(storage):
@@ -40,3 +43,36 @@ def test_factkey_supersession_hides_old_from_fts(storage):
     hits = storage.search_fts("p", "GraphQL")
     # superseded memory must not surface from FTS — that's the point.
     assert all(h.content != "uses GraphQL" for h in hits)
+
+
+def test_replace_does_not_leave_stale_fts_entries(storage):
+    """INSERT OR REPLACE of the same id must not duplicate the FTS entry.
+    Without recursive_triggers the delete trigger doesn't fire on REPLACE
+    and the index drifts from the content table."""
+    m = Memory.new(profile="p", type=MemoryType.FACT, content="uses GraphQL")
+    storage.add_memory(m)
+    m.search_keywords = "api query language"
+    storage.add_memory(m)
+
+    conn = storage._connect()
+    rows = conn.execute(
+        "SELECT rowid FROM memories_fts WHERE memories_fts MATCH 'GraphQL'"
+    ).fetchall()
+    assert len(rows) == 1
+
+
+def test_dim_mismatch_raises_clear_error(tmp_path):
+    s = SqliteStorage(path=tmp_path / "engram.db", dim=8)
+    s.init()
+    s.upsert_embedding("m1", [0.1] * 8)
+
+    s2 = SqliteStorage(path=tmp_path / "engram.db", dim=16)
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        s2.init()
+
+
+def test_same_dim_reopen_is_fine(tmp_path):
+    s = SqliteStorage(path=tmp_path / "engram.db", dim=8)
+    s.init()
+    s2 = SqliteStorage(path=tmp_path / "engram.db", dim=8)
+    s2.init()
