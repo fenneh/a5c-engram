@@ -99,4 +99,4 @@ Five demos in [`examples/`](examples/):
 - `real_llm_demo.py`: wire up Anthropic for real extraction.
 - `real_embedder_demo.py`: fake vs fastembed vs paid APIs on the same corpus.
 - `integrate_fastapi.py`: mount a Profile and the UI in your own FastAPI app.
-- `grdt_atlas_demo.py`: backfill from a Redis stream.
+- `redis_stream_backfill.py`: backfill from a Redis stream.

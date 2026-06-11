@@ -95,7 +95,7 @@ def test_hyde_uses_hallucinated_answer(tmp_path):
 
 def test_task_memories_are_not_in_vector_index(vec_profile):
     """Tasks are excluded from the vector index (per design)."""
-    vec_profile.remember("watch Arsenal lineup at 14:00", type="task")
-    qvec = vec_profile.embedder.embed("Arsenal")
+    vec_profile.remember("review the deploy checklist at 14:00", type="task")
+    qvec = vec_profile.embedder.embed("deploy checklist")
     hits = vec_profile.storage.search_vector("test", qvec, k=10)
     assert all(h.type.value != "task" for h in hits)

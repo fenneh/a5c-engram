@@ -1,6 +1,6 @@
 """Sanity-perf test at non-trivial profile sizes.
 
-5000 entries is well above what the grdt agents have today (~400) but
+5000 entries is well above a typical live agent profile (~400 entries) but
 well below what production-scale agent memory could reach (10k+). The
 test exists to catch regressions where someone adds an N+1 query or
 drops an index. Wallclock budgets are generous to stay stable on slow

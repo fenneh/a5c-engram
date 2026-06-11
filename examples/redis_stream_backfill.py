@@ -1,10 +1,11 @@
-"""Read agent:atlas:memory:* Redis streams from get-rich-or-die-tryin and
-ingest them into an a5c-engram profile.
+"""Backfill an a5c-engram profile from agent:{role}:memory:* Redis streams.
 
-This is illustrative — run from the grdt host where redis is reachable.
+Illustrative — assumes each stream entry carries `text`, `decision` and
+an optional `proposed_action_json` field, the shape an agent daemon
+might journal per session. Adapt the field mapping to your own streams.
 
 Usage:
-    uv run python examples/grdt_atlas_demo.py --redis redis://localhost:6379
+    uv run python examples/redis_stream_backfill.py --redis redis://localhost:6379
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ def main() -> None:
         raise SystemExit("This example needs `pip install redis`.") from e
 
     r = redis.Redis.from_url(args.redis, decode_responses=True)
-    profile_name = args.profile_name or f"grdt-{args.role}"
+    profile_name = args.profile_name or f"agent-{args.role}"
     p = Profile.open(profile_name, db_path=args.db_path)
 
     keys = r.keys(f"agent:{args.role}:memory:*")
