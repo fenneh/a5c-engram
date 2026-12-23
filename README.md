@@ -1,20 +1,38 @@
 # a5c-engram
 
-Self-hostable memory for Python agents, with a UI for browsing what got stored.
+Self-hostable, extraction-first memory for Python agents, backed by a single SQLite file and an inspection UI.
 
-Default config is fully local. SQLite for storage, a small ONNX embedder for vectors, no API keys needed. There are paid options (OpenAI, Voyage, Anthropic) if you want them.
+By default everything runs locally with zero API keys: SQLite (FTS5 + `sqlite-vec`) for storage and a CPU-only ONNX embedder (`fastembed`) for semantic search. When you want higher-capacity models, you can plug in OpenAI or Voyage for embeddings and Anthropic (or any custom adapter) for LLM extraction, paraphrasing, HyDE, and synthesis.
 
-## 60-second quickstart
+## Installation
+
+Requires Python 3.11+.
 
 ```bash
-uv add a5c-engram
-curl -LO https://raw.githubusercontent.com/fenneh/a5c-engram/main/examples/quickstart.py
-python quickstart.py
+uv add a5c-engram                          # core + local ONNX embedder
+uv add 'a5c-engram[paid]'                  # OpenAI and Voyage embedders
+uv add 'a5c-engram[anthropic]'             # Anthropic LLM adapter
+uv add 'a5c-engram[sentence-transformers]' # sentence-transformers embedder
+uv add 'a5c-engram[all]'                   # all optional integrations
 ```
 
-You should see:
+On first run with the default embedder, `fastembed` downloads `BAAI/bge-small-en-v1.5` (~120 MB) to `~/.cache/fastembed`. After that, everything runs offline.
 
+## Quickstart
+
+### Zero-setup demo
+
+The quickstart example uses the built-in hash embedder and stub LLM in a temporary database—no network access or model downloads required:
+
+```bash
+git clone https://github.com/fenneh/a5c-engram && cd a5c-engram
+uv sync
+uv run python examples/quickstart.py
 ```
+
+Expected output:
+
+```text
 query: what do we use as the api gateway?
   [1] the api gateway is caddy
   [2] the staging cluster lives in eu-west-1
@@ -24,139 +42,207 @@ supersession chain for the top hit:
   v2 (current): the api gateway is caddy
 ```
 
-The script runs on the built-in fakes: hash embedder, stub LLM, db in a temp dir. No network, no model download. Drop the `embedder=` / `llm=` arguments in the script to use the real local embedder instead.
+Remove the `embedder=` and `llm=` arguments in the script to switch to the real local embedder.
+
+### Basic usage
 
 ```python
 from a5c_engram import Profile
 
-p = Profile.open("my-agent")
+with Profile.open("my-agent") as p:
+    # Extract durable memories from a conversation.
+    p.ingest([
+        {"role": "user", "content": "My name is Alice."},
+        {"role": "user", "content": "We deploy every Thursday at 14:00 UTC."},
+    ], session_id="onboarding-1")
 
-# Pull memories out of a conversation.
-p.ingest([
-    {"role": "user", "content": "My name is Alice."},
-    {"role": "user", "content": "We deploy every Thursday at 14:00 UTC."},
-])
+    # Or write directly when you already know the shape.
+    p.remember("the project uses GraphQL", type="fact", topic="api_style")
+    p.remember("the project uses gRPC", type="fact", topic="api_style")
 
-# Or write one directly.
-p.remember("the project uses GraphQL", type="fact", topic="api_style")
-p.remember("the project uses gRPC",    type="fact", topic="api_style")
-
-# Then ask.
-print(p.recall("what api do we use?").hits[0].memory.content)
-# "the project uses gRPC"
-# (GraphQL is still in the db but marked superseded so it stops
-# showing up in recall.)
+    # Retrieve with multi-channel RRF recall.
+    result = p.recall("what api do we use?")
+    print(result.hits[0].memory.content)
+    # -> "the project uses gRPC"
+    # ("GraphQL" stays in the database marked superseded so history is preserved
+    # without polluting active recall.)
 ```
 
-## Install
+## How It Works
 
-```bash
-uv add a5c-engram                     # core + local embedder
-uv add 'a5c-engram[paid]'             # OpenAI / Voyage embedders
-uv add 'a5c-engram[anthropic]'        # real LLM extraction
-```
+### Memory model and supersession
 
-First call downloads a 120MB ONNX model (`BAAI/bge-small-en-v1.5`) into `~/.cache/fastembed`. After that everything runs offline.
+Every memory belongs to an isolated named `Profile` and has one of four types:
 
-## UI
+| Type | Purpose | Indexed in vectors |
+|---|---|---|
+| `fact` | Stable, atomic knowledge (`"the project uses gRPC"`) | Yes |
+| `event` | Time-stamped occurrence (`"deployed v2.1 on 2026-05-21"`) | Yes |
+| `instruction` | Behavioural or procedural rule (`"never deploy on Fridays"`) | Yes |
+| `task` | Ephemeral work item (`"review PR #42 tomorrow"`) | No |
 
-```bash
-uv run python -m a5c_engram.server
-# api at  http://localhost:8000/api/
-# ui  at  http://localhost:8000/ui
-```
+Facts and instructions can carry a `fact_key` (passed as `topic=` to `remember()`). Writing a new memory under an existing `fact_key` atomically increments its version and marks the previous head as superseded. Superseded entries drop out of recall immediately, while the full version history remains queryable via `storage.supersession_chain(memory_id)`.
 
-The recall playground. Type a query, see what each channel returned, see the fused result underneath.
+Writes are idempotent: repeating `remember()` with the same content and topic is a no-op rather than growing the chain indefinitely.
 
-![Recall playground](docs/screenshots/recall.png)
+### Extraction and verification
 
-Memory detail page with the supersession chain. Here `api_style` got rewritten twice: GraphQL, then REST, then gRPC.
+`Profile.ingest()` records raw messages and extracts candidate memories in two stages:
 
-![Memory detail](docs/screenshots/memory_detail.png)
+1. **Deterministic pre-pass** catches high-signal patterns without an LLM call (self-references, ISO dates, `key = value` numeric facts, instruction and task phrasing).
+2. **LLM extraction** (`use_llm=True`) handles the remaining conversational context using full-chunk passes plus overlapping detail windows for long transcripts.
 
-More screenshots (profiles index, memory list with filters) live in [`docs/screenshots/`](docs/screenshots/).
+Every candidate passes an eight-check verifier (length bounds, valid type, confidence range, source-token overlap, `snake_case` topic format) before commit. Non-task memories are also augmented with short search-query paraphrases that are indexed alongside the original content in both FTS5 and the vector store.
 
-Forget buttons are off by default. Set `A5C_ENGRAM_UI_WRITES=1` if you want them.
+### Six-channel retrieval and ranking
 
-## How it works
+`Profile.recall()` queries six channels and merges them with weighted Reciprocal Rank Fusion (RRF):
 
-A memory is one of four kinds: fact, event, instruction, or task. Each one has a content string. Facts and instructions can also carry a `fact_key` topic slug.
+1. **Memory FTS** — BM25 over memory content and paraphrases.
+2. **Exact `fact_key`** — direct topic lookup from candidate query tokens.
+3. **Raw message FTS** — BM25 fallback over original ingested conversation messages.
+4. **Vector similarity** — nearest-neighbour search via `sqlite-vec`.
+5. **Temporal window** — deterministic parser for phrases like `"yesterday"`, `"today"`, or `"last 24 hours"`.
+6. **HyDE** — embeds a hypothetical answer generated by the LLM (automatically skipped on temporal queries).
 
-Ingest pulls memories out of a conversation. A regex pre-pass catches the cheap stuff (dates, numeric assignments, "always X", "my name is Y", etc) without calling the LLM. The LLM handles the rest.
+Each `RecallHit` exposes `score` (for ordering within a query) and `channel_count` (how many distinct channels surfaced the memory—useful as a cross-channel confidence signal).
 
-Every non-task memory also gets a few short paraphrases from the LLM. Those go into the FTS index and into the embedding, so the same memory is reachable from a few different lexical shapes.
-
-When a new fact lands under an existing `fact_key`, the older version is marked superseded and stops appearing in recall. The chain stays in the database so you can inspect it.
-
-Recall runs six channels in parallel:
-
-1. FTS over content + paraphrases.
-2. Exact `fact_key` lookup.
-3. FTS over the raw ingested messages.
-4. Vector similarity.
-5. Time-window match for "yesterday" or "last 24 hours" style queries.
-6. HyDE: embed the LLM's hypothetical answer and search for that.
-
-Results merge with Reciprocal Rank Fusion. Temporal queries skip HyDE because we already know the answer shape.
-
-Ranking is similarity-only by default. Pass `weights=` to blend in importance (`extra={"importance": 0.9}` on the memory) and recency decay:
+By default, results are ordered strictly by RRF score. Pass `RecallWeights` to blend in importance (`extra={"importance": 0.9}`) and exponential recency decay:
 
 ```python
 from a5c_engram import RecallWeights
 
-p.recall("rotation policy", weights=RecallWeights(similarity=1.0, importance=0.5, recency=0.3, half_life_days=14))
+result = p.recall(
+    "rotation policy",
+    weights=RecallWeights(
+        similarity=1.0,
+        importance=0.5,
+        recency=0.3,
+        half_life_days=14,
+    ),
+)
 ```
 
-## Expiry and pruning
+## Expiry and Filtering
 
-Memories can carry a TTL. Expired ones stop showing up in recall and list; `prune()` deletes them.
+### Time-to-live and pruning
+
+Attach a unix timestamp via `expires_at=` to create expiring memories. Expired entries are excluded from `recall()`, `list()`, and `fact_key` lookups immediately. Call `prune()` on your own schedule to reclaim storage:
 
 ```python
-p.remember("session token is in 1password", expires_at=time.time() + 86400)
-# 24h later it no longer appears anywhere
-p.prune()  # delete expired rows, returns the count
+import time
+
+p.remember("staging token is in 1password", expires_at=time.time() + 86_400)
+
+# Later: delete expired rows and their vectors; returns count removed.
+removed = p.prune()
 ```
 
-There is no automatic decay beyond that. If you want periodic cleanup, call `prune()` on a schedule.
+### Filtering by `extra` metadata
 
-## Filtering by extra fields
-
-`remember()` takes an `extra` dict. `list()` can filter on it (equality on top-level keys, runs in SQL via `json_extract`):
+Attach arbitrary JSON metadata to any memory with `extra=` and filter on top-level keys in SQL (`json_extract`):
 
 ```python
-p.remember("imported note", extra={"source": "wiki"})
+p.remember("architecture notes", extra={"source": "wiki", "team": "platform"})
 p.list(extra_filter={"source": "wiki"})
 ```
 
-Same thing over HTTP: `GET /api/profiles/{name}/memories?extra={"source":"wiki"}`.
-
-## Embedders
-
-| Embedder | What | Install |
-|---|---|---|
-| `FastEmbedder` (default) | local, CPU only, 120MB ONNX | base install |
-| `OpenAIEmbedder` | API, `text-embedding-3-small` | `[paid]` + `OPENAI_API_KEY` |
-| `VoyageEmbedder` | API, `voyage-3` | `[paid]` + `VOYAGE_API_KEY` |
-| `BgeSmallEmbedder` | sentence-transformers | `[sentence-transformers]` |
-| `FakeEmbedder` | hash-based stub for tests | base install |
-
-Pass `embedder=` to `Profile.open()`, or set `A5C_ENGRAM_EMBEDDER` to pick by name.
-
-Stored vectors are tied to the embedder's dimension. Opening an existing db with a different-dimension embedder raises at open time. To switch models, migrate into a fresh db (copies everything verbatim, recomputes vectors):
+The same filter works over HTTP:
 
 ```bash
-python -m a5c_engram.migrate old.db new.db --embedder fastembed
+curl 'http://127.0.0.1:8000/api/profiles/my-agent/memories?extra=%7B%22source%22%3A%22wiki%22%7D'
 ```
 
-LLMs work the same way. `LLMAdapter` has four methods (`extract`, `paraphrase`, `hyde`, `synthesise`). `AnthropicLLM` is included; copy that file to add OpenAI, Ollama, etc.
+## Embedders, LLMs, and Migration
+
+### Embedders
+
+| Class | Backend | Install / Config |
+|---|---|---|
+| `FastEmbedder` (default) | Local CPU ONNX (`BAAI/bge-small-en-v1.5`, 384d) | Base install |
+| `OpenAIEmbedder` | OpenAI API (`text-embedding-3-small`, 1536d) | `[paid]` + `OPENAI_API_KEY` |
+| `VoyageEmbedder` | Voyage API (`voyage-3`, 1024d) | `[paid]` + `VOYAGE_API_KEY` |
+| `BgeSmallEmbedder` | `sentence-transformers` (`BAAI/bge-small-en-v1.5`, 384d) | `[sentence-transformers]` |
+| `FakeEmbedder` | Deterministic hash vectors (tests/demos) | Base install |
+
+Pass `embedder=` directly to `Profile.open()` or set `A5C_ENGRAM_EMBEDDER` (`fastembed`, `openai`, `voyage`, `bge`, `fake`).
+
+### Migrating between embedding models
+
+Vector tables are tied to an embedder's dimensionality; opening an existing database with a mismatched dimension raises an error at startup rather than corrupting vectors. Use the migration CLI (or `a5c_engram.migrate.reembed`) to copy all messages and memories into a new database and recompute vectors safely without modifying the source file:
+
+```bash
+uv run python -m a5c_engram.migrate old.db new.db --embedder openai
+```
+
+### Custom LLMs
+
+`LLMAdapter` is a four-method protocol (`extract`, `paraphrase`, `hyde`, `synthesise`). `AnthropicLLM` is included under `[anthropic]`; use [`src/a5c_engram/llm/anthropic.py`](src/a5c_engram/llm/anthropic.py) as a template for OpenAI, Ollama, or any other provider.
+
+## HTTP API and Inspection UI
+
+Launch the built-in FastAPI server and HTMX inspection UI:
+
+```bash
+uv run a5c-engram
+# or: uv run python -m a5c_engram.server
+# API: http://127.0.0.1:8000/api/
+# UI:  http://127.0.0.1:8000/ui
+```
+
+### Key endpoints
+
+| Method & Path | Description |
+|---|---|
+| `GET /api/profiles` | List profiles with per-type memory counts |
+| `POST /api/profiles/{name}/ingest` | Ingest conversation messages and commit extracted memories |
+| `POST /api/profiles/{name}/remember` | Write a memory directly |
+| `POST /api/profiles/{name}/recall` | Run multi-channel recall (supports optional `weights` and `synthesise`) |
+| `GET /api/profiles/{name}/memories` | List memories (filter by `type`, `topic`, `extra`, `include_expired`) |
+| `GET /api/profiles/{name}/memories/{id}` | Fetch a memory and its supersession chain |
+| `DELETE /api/profiles/{name}/memories/{id}` | Permanently delete a memory and its vector |
+| `POST /api/profiles/{name}/prune` | Delete expired memories for a profile |
+
+### Inspection UI
+
+The recall playground shows each retrieval channel alongside the final fused ranking:
+
+![Recall playground](docs/screenshots/recall.png)
+
+The memory detail view displays metadata and the full supersession chain (here `api_style` evolved from GraphQL to REST to gRPC):
+
+![Memory detail](docs/screenshots/memory_detail.png)
+
+Additional screenshots (profiles index and filtered memory list) are in [`docs/screenshots/`](docs/screenshots/). Destructive Forget buttons are disabled in the UI by default; set `A5C_ENGRAM_UI_WRITES=1` to enable them.
+
+## Configuration
+
+| Environment Variable | Default | Purpose |
+|---|---|---|
+| `A5C_ENGRAM_DB` | `~/.a5c-engram/engram.db` | SQLite database file path |
+| `A5C_ENGRAM_EMBEDDER` | `fastembed` | Default embedder (`fastembed`, `openai`, `voyage`, `bge`, `fake`) |
+| `A5C_ENGRAM_HOST` | `127.0.0.1` | Server bind host |
+| `A5C_ENGRAM_PORT` | `8000` | Server bind port |
+| `A5C_ENGRAM_UI_WRITES` | unset (`0`) | Set to `1` to show Forget buttons in the UI |
 
 ## Examples
 
-Six demos in [`examples/`](examples/):
+Runnable scripts live in [`examples/`](examples/):
 
-- `quickstart.py`: the 60-second tour from the top of this file.
-- `chatbot_demo.py`: no setup, runs against the fakes, walks through everything.
-- `real_llm_demo.py`: wire up Anthropic for real extraction.
-- `real_embedder_demo.py`: fake vs fastembed vs paid APIs on the same corpus.
-- `integrate_fastapi.py`: mount a Profile and the UI in your own FastAPI app.
-- `redis_stream_backfill.py`: backfill from a Redis stream.
+- [`quickstart.py`](examples/quickstart.py) — zero-config tour using fake adapters and a temporary DB.
+- [`chatbot_demo.py`](examples/chatbot_demo.py) — end-to-end conversation ingest, supersession, and recall.
+- [`real_llm_demo.py`](examples/real_llm_demo.py) — extraction and paraphrasing with `AnthropicLLM`.
+- [`real_embedder_demo.py`](examples/real_embedder_demo.py) — side-by-side comparison of embedders on the same corpus.
+- [`integrate_fastapi.py`](examples/integrate_fastapi.py) — mounting a `Profile` and the inspection UI inside an existing FastAPI app.
+- [`redis_stream_backfill.py`](examples/redis_stream_backfill.py) — backfilling memories from a Redis Stream.
+
+## Development
+
+```bash
+uv sync --extra dev
+uv run pytest
+uv run ruff check .
+uv run ruff format --check .
+```
+
+Part of the `a5c` toolkit alongside [a5c-murmur](https://github.com/fenneh/a5c-murmur) (agent communication bus and structured debate). Licensed under MIT.
