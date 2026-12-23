@@ -1,0 +1,119 @@
+# a5c-engram
+
+> Self-hostable, extraction-first memory library for Python 3.11+ agents backed by SQLite (FTS5 + sqlite-vec), with a FastAPI HTTP API and inspection UI.
+
+## Install
+
+```bash
+uv add a5c-engram                          # core + FastEmbedder (BAAI/bge-small-en-v1.5, 384d ONNX)
+uv add 'a5c-engram[paid]'                  # OpenAIEmbedder, VoyageEmbedder
+uv add 'a5c-engram[anthropic]'             # AnthropicLLM
+uv add 'a5c-engram[sentence-transformers]' # BgeSmallEmbedder
+uv add 'a5c-engram[all]'                   # all extras
+```
+
+## Public Python API
+
+Top-level exports (`from a5c_engram import ...`):
+`Profile`, `Memory`, `MemoryType`, `Message`, `RecallHit`, `RecallResult`, `RecallWeights`.
+
+### `Profile`
+
+```python
+Profile.open(
+    name: str,
+    *,
+    storage: StorageAdapter | None = None,
+    embedder: EmbedAdapter | None = None,  # defaults to default_embedder()
+    llm: LLMAdapter | None = None,         # defaults to FakeLLM()
+    db_path: str | None = None,            # defaults to A5C_ENGRAM_DB or ~/.a5c-engram/engram.db
+) -> Profile
+```
+
+Supports context manager (`with Profile.open(...) as p:`) and `p.close()`.
+
+Methods:
+- `p.ingest(messages: list[dict | Message], *, session_id: str | None = None, use_llm: bool = True) -> list[Memory]`
+  Stores raw messages (deduped by `content_id`), runs deterministic regex extraction + optional LLM dual-pass extraction, verifies candidates (8 checks), generates paraphrases for non-task memories, commits, and indexes embeddings.
+- `p.remember(content: str, *, type: str | MemoryType = MemoryType.FACT, topic: str | None = None, session_id: str | None = None, expires_at: float | None = None, extra: dict[str, Any] | None = None) -> Memory`
+  Direct write bypassing extraction. Idempotent on `(profile, type, session_id, topic, content)`. Repeated writes with the same `topic` and identical `content` no-op instead of extending the supersession chain. Raises `ValueError` on empty/whitespace content, content > 10,000 chars (`MAX_DIRECT_CONTENT_CHARS`), or invalid `type`.
+- `p.recall(query: str, *, k: int = 10, use_hyde: bool = True, synthesise: bool = False, weights: RecallWeights | None = None) -> RecallResult`
+  Runs 6 channels (`fts`, `factkey`, `raw`, `vector`, `temporal`, `hyde`), merges via weighted RRF (`k=60`), optionally rescores with `weights`, and optionally synthesises an answer via `llm.synthesise()`. Temporal queries automatically skip HyDE.
+- `p.list(*, type: str | MemoryType | None = None, topic: str | None = None, extra_filter: dict[str, Any] | None = None, include_expired: bool = False, limit: int = 100, offset: int = 0) -> list[Memory]`
+  Returns memories newest first. `extra_filter` matches top-level keys in `extra` via SQLite `json_extract` equality (ANDed).
+- `p.forget(memory_id: str) -> bool`
+  Deletes memory row (FTS deleted via trigger) and vector row.
+- `p.prune() -> int`
+  Deletes memories where `expires_at <= now` for this profile; returns deleted count.
+- `p.storage.supersession_chain(mem_id: str) -> list[Memory]`
+  Returns all versions for a memory's `fact_key` ordered oldest to newest.
+
+### Data Types
+
+- `MemoryType(StrEnum)`: `"fact"`, `"event"`, `"instruction"`, `"task"`.
+  Note: `task` memories are intentionally excluded from `memories_vec` and paraphrasing.
+- `RecallWeights(similarity=1.0, importance=0.0, recency=0.0, half_life_days=30.0)`:
+  `final = similarity * norm_rrf + importance * extra.get("importance", 0.0) + recency * exp(-age_days / half_life_days)`.
+  Raises `ValueError` if `half_life_days <= 0`.
+- `RecallHit(memory, channel, rank, score, channel_count)`:
+  `score` is rank-based RRF (not cross-query comparable). Use `channel_count` (number of channels that surfaced the hit) as a strength signal.
+- `RecallResult(query, hits, by_channel, synthesis)`
+
+## Embedders & Migration
+
+Built-in adapters (`a5c_engram.embed.*`):
+- `FastEmbedder(model_name="BAAI/bge-small-en-v1.5", dim=None)` — 384d local ONNX (default)
+- `OpenAIEmbedder(model="text-embedding-3-small", api_key=None, dim=None)` — 1536d (`OPENAI_API_KEY`)
+- `VoyageEmbedder(model="voyage-3", api_key=None, dim=None, input_type="document")` — 1024d (`VOYAGE_API_KEY`)
+- `BgeSmallEmbedder(model_name="BAAI/bge-small-en-v1.5")` — 384d (`sentence-transformers`)
+- `FakeEmbedder(dim=384)` — deterministic hash stub for tests
+
+`default_embedder(kind=None)` reads `A5C_ENGRAM_EMBEDDER` (`fastembed`, `fake`, `openai`, `voyage`, `bge`); raises `ValueError` on unknown values.
+
+Dimension mismatch on `SqliteStorage.init()` raises `ValueError`. Migrate to a new DB without modifying the source:
+
+```python
+from a5c_engram.migrate import reembed
+stats = reembed("old.db", "new.db", embedder, batch_size=64)
+# -> {"messages": int, "memories": int, "embedded": int}
+```
+
+CLI: `python -m a5c_engram.migrate src.db dst.db [--embedder fastembed] [--batch-size 64]`
+
+## Custom Adapters
+
+- `EmbedAdapter` (`a5c_engram.embed.base`): `dim: int`, `embed(text) -> list[float]`, `embed_batch(texts) -> list[list[float]]`.
+- `LLMAdapter` (`a5c_engram.llm.base`): `extract(text) -> list[ExtractionCandidate]`, `paraphrase(content) -> list[str]`, `hyde(query) -> str`, `synthesise(query, memories) -> str`. Built-in: `AnthropicLLM` (`a5c_engram.llm.anthropic`, `ANTHROPIC_API_KEY`), `FakeLLM` (`a5c_engram.llm.fake`).
+- `StorageAdapter` (`a5c_engram.storage.base`): protocol implemented by `SqliteStorage`.
+
+## HTTP Server & Endpoints
+
+Start: `a5c-engram` or `python -m a5c_engram.server` (default `http://127.0.0.1:8000`).
+UI routes at `/ui`, `/ui/p/{name}`, `/ui/p/{name}/m/{mem_id}`, `/ui/p/{name}/recall`, `/ui/p/{name}/sessions`.
+
+- `GET /api/profiles` -> `[{name, counts, last_ingested_at, total}]`
+- `POST /api/profiles/{name}/ingest` — body `{messages, session_id?, use_llm?}` -> `{committed: [Memory]}`
+- `POST /api/profiles/{name}/remember` — body `{content, type?, topic?, session_id?, expires_at?, extra?}` -> `Memory` (400 on validation error)
+- `POST /api/profiles/{name}/recall` — body `{query, k? (1..200), use_hyde?, synthesise?, weights?: {similarity, importance, recency, half_life_days}}` -> `{query, synthesis, hits, by_channel}`
+- `GET /api/profiles/{name}/memories` — query `type?`, `topic?`, `extra?` (JSON object), `include_expired?`, `limit?` (1..1000), `offset?` (>=0) -> `[Memory]` (400 on bad `type` or `extra`)
+- `GET /api/profiles/{name}/memories/{mem_id}` -> `{memory, chain}` (404 if missing or belongs to another profile)
+- `DELETE /api/profiles/{name}/memories/{mem_id}` -> `{forgot: mem_id}` (404 if missing or belongs to another profile)
+- `POST /api/profiles/{name}/prune` -> `{pruned: int}`
+
+## Environment Variables
+
+- `A5C_ENGRAM_DB` — SQLite path (default `~/.a5c-engram/engram.db`)
+- `A5C_ENGRAM_EMBEDDER` — `fastembed` | `fake` | `openai` | `voyage` | `bge` (default `fastembed`)
+- `A5C_ENGRAM_HOST` — bind host (default `127.0.0.1`)
+- `A5C_ENGRAM_PORT` — bind port (default `8000`)
+- `A5C_ENGRAM_UI_WRITES` — set to `1` to enable Forget buttons in the HTML UI
+- `OPENAI_API_KEY`, `VOYAGE_API_KEY`, `ANTHROPIC_API_KEY` — optional provider keys
+
+## Examples
+
+- `examples/quickstart.py` — offline tour with fakes
+- `examples/chatbot_demo.py` — conversation ingest + supersession + recall
+- `examples/real_llm_demo.py` — `AnthropicLLM` usage
+- `examples/real_embedder_demo.py` — embedder comparison
+- `examples/integrate_fastapi.py` — mounting `mount_ui()` in a custom FastAPI app
+- `examples/redis_stream_backfill.py` — backfilling from a Redis stream
