@@ -104,3 +104,53 @@ def test_ingest_endpoint(client):
     committed = r.json()["committed"]
     assert committed
     assert any(m["type"] == "instruction" for m in committed)
+
+
+def test_cross_profile_memory_isolation(client):
+    m = client.post("/api/profiles/alice/remember", json={"content": "alice secret"}).json()
+    mem_id = m["id"]
+
+    assert client.get(f"/api/profiles/bob/memories/{mem_id}").status_code == 404
+    assert client.delete(f"/api/profiles/bob/memories/{mem_id}").status_code == 404
+    assert client.get(f"/ui/p/bob/m/{mem_id}").status_code == 404
+    # Still intact under alice
+    assert client.get(f"/api/profiles/alice/memories/{mem_id}").status_code == 200
+
+
+def test_invalid_type_returns_400(client):
+    assert client.get("/api/profiles/atlas/memories", params={"type": "bogus"}).status_code == 400
+    assert client.get("/ui/p/atlas", params={"type": "bogus"}).status_code == 400
+
+
+def test_recall_endpoint_accepts_weights(client):
+    client.post(
+        "/api/profiles/atlas/remember",
+        json={"content": "backup runs on primary", "extra": {"importance": 1.0}},
+    )
+    client.post(
+        "/api/profiles/atlas/remember",
+        json={"content": "backup runs on replica", "extra": {"importance": 0.0}},
+    )
+    r = client.post(
+        "/api/profiles/atlas/recall",
+        json={
+            "query": "backup runs",
+            "use_hyde": False,
+            "weights": {"similarity": 0.1, "importance": 1.0, "recency": 0.0, "half_life_days": 14},
+        },
+    )
+    assert r.status_code == 200
+    assert r.json()["hits"][0]["memory"]["content"] == "backup runs on primary"
+
+
+def test_prune_endpoint(client):
+    import time
+
+    client.post(
+        "/api/profiles/atlas/remember",
+        json={"content": "short lived note", "expires_at": time.time() - 10},
+    )
+    client.post("/api/profiles/atlas/remember", json={"content": "permanent note"})
+    r = client.post("/api/profiles/atlas/prune")
+    assert r.status_code == 200
+    assert r.json() == {"pruned": 1}

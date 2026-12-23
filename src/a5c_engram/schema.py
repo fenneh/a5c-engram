@@ -121,6 +121,10 @@ class RecallWeights:
     recency: float = 0.0
     half_life_days: float = 30.0
 
+    def __post_init__(self) -> None:
+        if self.half_life_days <= 0:
+            raise ValueError("half_life_days must be > 0")
+
 
 @dataclass
 class RecallHit:

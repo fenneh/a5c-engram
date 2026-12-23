@@ -47,7 +47,10 @@ def mount_ui(app: FastAPI, *, get_profile: Callable[[str], object]) -> None:
             result = p.recall(q, k=20, use_hyde=False)
             mems = [h.memory for h in result.hits]
         else:
-            mems = p.list(type=type, topic=topic, limit=200)
+            try:
+                mems = p.list(type=type, topic=topic, limit=200)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
         return TEMPLATES.TemplateResponse(
             request,
             "memories.html",
@@ -64,7 +67,7 @@ def mount_ui(app: FastAPI, *, get_profile: Callable[[str], object]) -> None:
     def ui_memory(request: Request, name: str, mem_id: str):
         p = get_profile(name)
         m = p.storage.get_memory(mem_id)
-        if m is None:
+        if m is None or m.profile != name:
             raise HTTPException(status_code=404)
         chain = p.storage.supersession_chain(mem_id)
         return TEMPLATES.TemplateResponse(

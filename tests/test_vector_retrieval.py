@@ -99,3 +99,27 @@ def test_task_memories_are_not_in_vector_index(vec_profile):
     qvec = vec_profile.embedder.embed("deploy checklist")
     hits = vec_profile.storage.search_vector("test", qvec, k=10)
     assert all(h.type.value != "task" for h in hits)
+
+
+def test_vector_search_not_starved_by_other_profiles(tmp_path):
+    """Many closer vectors in another profile must not crowd out hits for the
+    queried profile when sqlite-vec runs global k-NN before joining."""
+    target_vec = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    slightly_farther = [0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    mapping = {"query": target_vec, "target fact in bob": slightly_farther}
+    for i in range(80):
+        mapping[f"alice closer fact {i}"] = target_vec
+
+    emb = MockEmbedder(mapping)
+    storage = SqliteStorage(path=tmp_path / "engram.db", dim=emb.dim)
+    storage.init()
+    alice = Profile("alice", storage=storage, embedder=emb, llm=FakeLLM())
+    bob = Profile("bob", storage=storage, embedder=emb, llm=FakeLLM())
+
+    for i in range(80):
+        alice.remember(f"alice closer fact {i}")
+    bob.remember("target fact in bob")
+
+    hits = bob.storage.search_vector("bob", target_vec, k=5)
+    assert [h.content for h in hits] == ["target fact in bob"]
+    storage.close()

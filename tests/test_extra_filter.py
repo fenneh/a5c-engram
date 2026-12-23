@@ -37,6 +37,12 @@ def test_extra_filter_combines_with_type(profile):
     assert [m.content for m in rows] == ["a fact"]
 
 
+def test_extra_filter_special_key_characters(profile):
+    profile.remember("from header", extra={"content-type": "text/plain", "a.b": "yes"})
+    rows = profile.list(extra_filter={"content-type": "text/plain", "a.b": "yes"})
+    assert [m.content for m in rows] == ["from header"]
+
+
 def test_api_list_extra_filter(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 

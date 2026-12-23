@@ -105,9 +105,30 @@ class SqliteStorage:
         # has its own connection. _vec_available is set on first open and
         # then read-only, so it's safe across threads.
         self._tls = threading.local()
+        self._conns: list[sqlite3.Connection] = []
+        self._conns_lock = threading.Lock()
         self._vec_available = False
         self._vec_check_done = False
         self._init_lock = threading.Lock()
+
+    def close(self) -> None:
+        """Close all SQLite connections opened by this storage instance."""
+        with self._conns_lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._tls = threading.local()
+
+    def __enter__(self) -> SqliteStorage:
+        self.init()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     # ---- lifecycle -------------------------------------------------
     def _connect(self) -> sqlite3.Connection:
@@ -143,6 +164,8 @@ class SqliteStorage:
             except Exception:
                 pass
         self._tls.conn = conn
+        with self._conns_lock:
+            self._conns.append(conn)
         return conn
 
     def init(self) -> None:
@@ -284,8 +307,9 @@ class SqliteStorage:
             args.append(topic)
         if extra_filter:
             for key, val in extra_filter.items():
+                escaped = key.replace('"', '""')
                 q += " AND json_extract(extra, ?) = ?"
-                args += [f"$.{key}", val]
+                args += [f'$."{escaped}"', val]
         if not include_expired:
             q += " AND (expires_at IS NULL OR expires_at > ?)"
             args.append(time.time())
@@ -440,21 +464,34 @@ class SqliteStorage:
         return self.latest_for_factkey(profile, topic)
 
     def search_vector(self, profile: str, embedding: list[float], k: int = 10) -> list[Memory]:
-        if not self._vec_available:
+        if not self._vec_available or k <= 0:
             return []
         conn = self._connect()
-        rows = conn.execute(
-            """
-            SELECT m.* FROM memories_vec v
-            JOIN memories m ON m.id = v.memory_id
-            WHERE v.embedding MATCH ? AND k = ? AND m.profile = ?
-              AND m.superseded_by IS NULL
-              AND (m.expires_at IS NULL OR m.expires_at > ?)
-            ORDER BY v.distance
-            """,
-            (_f32_blob(embedding), k, profile, time.time()),
-        ).fetchall()
-        return [_row_to_memory(r) for r in rows]
+        total = conn.execute("SELECT COUNT(*) FROM memories_vec").fetchone()[0]
+        if total == 0:
+            return []
+        blob = _f32_blob(embedding)
+        now = time.time()
+        # sqlite-vec applies `k = ?` globally across memories_vec before the
+        # JOIN filters by profile, superseded_by, and expires_at. Over-fetch
+        # and widen if filtered rows leave us short of k.
+        vec_k = min(total, max(k * 4, 64))
+        while True:
+            rows = conn.execute(
+                """
+                SELECT m.* FROM memories_vec v
+                JOIN memories m ON m.id = v.memory_id
+                WHERE v.embedding MATCH ? AND k = ? AND m.profile = ?
+                  AND m.superseded_by IS NULL
+                  AND (m.expires_at IS NULL OR m.expires_at > ?)
+                ORDER BY v.distance
+                LIMIT ?
+                """,
+                (blob, vec_k, profile, now, k),
+            ).fetchall()
+            if len(rows) >= k or vec_k >= total:
+                return [_row_to_memory(r) for r in rows]
+            vec_k = min(total, vec_k * 4)
 
     def search_temporal(
         self, profile: str, start_ts: float, end_ts: float, k: int = 50

@@ -65,7 +65,9 @@ def seed() -> None:
 
     # A few other memories.
     p.remember("Never deploy on Fridays.", type="instruction", topic="deploy_policy")
-    p.remember("Run migrations on the Sunday window only.", type="instruction", topic="migration_window")
+    p.remember(
+        "Run migrations on the Sunday window only.", type="instruction", topic="migration_window"
+    )
     p.remember("Deployed v2.1 to production on 2026-05-21.", type="event")
     p.remember("Review PR #432 by Thursday.", type="task")
     p.remember("Postgres uses MVCC for read isolation.", type="fact", topic="database_concurrency")

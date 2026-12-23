@@ -79,6 +79,18 @@ class Profile:
             llm = FakeLLM()
         return cls(name, storage=storage, embedder=embedder, llm=llm)
 
+    def close(self) -> None:
+        """Close underlying storage resources if supported."""
+        close_fn = getattr(self.storage, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def __enter__(self) -> Profile:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
     # ------------------------------------------------------------------
     def ingest(
         self,

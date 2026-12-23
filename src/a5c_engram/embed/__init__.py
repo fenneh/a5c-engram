@@ -16,6 +16,10 @@ def default_embedder(kind: str | None = None):
     import os
 
     kind = (kind or os.environ.get("A5C_ENGRAM_EMBEDDER", "fastembed")).lower()
+    if kind == "fastembed":
+        from a5c_engram.embed.fastembed import FastEmbedder
+
+        return FastEmbedder()
     if kind == "fake":
         return FakeEmbedder()
     if kind == "openai":
@@ -30,7 +34,6 @@ def default_embedder(kind: str | None = None):
         from a5c_engram.embed.bge import BgeSmallEmbedder
 
         return BgeSmallEmbedder()
-    # default
-    from a5c_engram.embed.fastembed import FastEmbedder
-
-    return FastEmbedder()
+    raise ValueError(
+        f"unknown embedder {kind!r}; expected one of: fastembed, fake, openai, voyage, bge"
+    )

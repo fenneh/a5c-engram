@@ -74,3 +74,17 @@ def test_api_404_routes(tmp_path, monkeypatch):
     c = TestClient(srv_module.app)
     r = c.get("/api/profiles/never-seen/memories/no-such-id")
     assert r.status_code == 404
+
+
+def test_unknown_embedder_raises():
+    from a5c_engram.embed import default_embedder
+
+    with pytest.raises(ValueError, match="unknown embedder"):
+        default_embedder("nonexistent")
+
+
+def test_profile_context_manager_closes_storage(tmp_path):
+    with Profile.open("ctx", db_path=str(tmp_path / "engram.db"), embedder=FakeEmbedder()) as p:
+        p.remember("stored inside context")
+        assert len(p.list()) == 1
+    assert p.storage._conns == []

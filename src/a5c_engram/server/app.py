@@ -4,12 +4,12 @@ import json
 import os
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from a5c_engram.profile import Profile
-from a5c_engram.schema import MemoryType
+from a5c_engram.schema import MemoryType, RecallWeights
 from a5c_engram.ui.routes import mount_ui
 
 _profiles: dict[str, Profile] = {}
@@ -38,11 +38,19 @@ class RememberBody(BaseModel):
     extra: dict[str, Any] | None = None
 
 
+class RecallWeightsBody(BaseModel):
+    similarity: float = 1.0
+    importance: float = 0.0
+    recency: float = 0.0
+    half_life_days: float = Field(30.0, gt=0)
+
+
 class RecallBody(BaseModel):
     query: str
-    k: int = 10
+    k: int = Field(10, ge=1, le=200)
     use_hyde: bool = True
     synthesise: bool = False
+    weights: RecallWeightsBody | None = None
 
 
 app = FastAPI(title="a5c-engram", version="0.1.0")
@@ -80,7 +88,23 @@ def api_remember(name: str, body: RememberBody):
 @app.post("/api/profiles/{name}/recall")
 def api_recall(name: str, body: RecallBody):
     p = _get(name)
-    result = p.recall(body.query, k=body.k, use_hyde=body.use_hyde, synthesise=body.synthesise)
+    weights = (
+        RecallWeights(
+            similarity=body.weights.similarity,
+            importance=body.weights.importance,
+            recency=body.weights.recency,
+            half_life_days=body.weights.half_life_days,
+        )
+        if body.weights is not None
+        else None
+    )
+    result = p.recall(
+        body.query,
+        k=body.k,
+        use_hyde=body.use_hyde,
+        synthesise=body.synthesise,
+        weights=weights,
+    )
     return {
         "query": result.query,
         "synthesis": result.synthesis,
@@ -116,11 +140,19 @@ def api_list(
     topic: str | None = None,
     extra: str | None = None,
     include_expired: bool = False,
-    limit: int = 100,
-    offset: int = 0,
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
 ):
     p = _get(name)
-    t = MemoryType(type) if type else None
+    t = None
+    if type is not None:
+        try:
+            t = MemoryType(type)
+        except ValueError:
+            valid = ", ".join(m.value for m in MemoryType)
+            raise HTTPException(
+                status_code=400, detail=f"unknown memory type {type!r}; must be one of: {valid}"
+            ) from None
     extra_filter = None
     if extra:
         try:
@@ -144,7 +176,7 @@ def api_list(
 def api_memory(name: str, mem_id: str):
     p = _get(name)
     m = p.storage.get_memory(mem_id)
-    if m is None:
+    if m is None or m.profile != name:
         raise HTTPException(status_code=404, detail="not found")
     chain = p.storage.supersession_chain(mem_id)
     return {"memory": m.to_dict(), "chain": [c.to_dict() for c in chain]}
@@ -153,10 +185,19 @@ def api_memory(name: str, mem_id: str):
 @app.delete("/api/profiles/{name}/memories/{mem_id}")
 def api_forget(name: str, mem_id: str):
     p = _get(name)
+    m = p.storage.get_memory(mem_id)
+    if m is None or m.profile != name:
+        raise HTTPException(status_code=404, detail="not found")
     ok = p.forget(mem_id)
     if not ok:
         raise HTTPException(status_code=404, detail="not found")
     return {"forgot": mem_id}
+
+
+@app.post("/api/profiles/{name}/prune")
+def api_prune(name: str):
+    p = _get(name)
+    return {"pruned": p.prune()}
 
 
 @app.get("/api/profiles")

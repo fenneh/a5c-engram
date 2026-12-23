@@ -78,3 +78,19 @@ def test_weighted_scores_are_descending(profile):
     scores = [h.score for h in result.hits]
     assert scores == sorted(scores, reverse=True)
     assert [h.rank for h in result.hits] == list(range(1, len(result.hits) + 1))
+
+
+def test_invalid_half_life_rejected():
+    import pytest
+
+    with pytest.raises(ValueError, match="half_life_days"):
+        RecallWeights(half_life_days=0)
+    with pytest.raises(ValueError, match="half_life_days"):
+        RecallWeights(half_life_days=-5)
+
+
+def test_non_numeric_importance_falls_back_to_zero(profile):
+    profile.remember("deploy runs on tuesdays", extra={"importance": "high"})
+    profile.remember("deploy runs on wednesdays", extra={"importance": None})
+    result = profile.recall("deploy runs", weights=RecallWeights(similarity=0.5, importance=0.5))
+    assert len(result.hits) == 2

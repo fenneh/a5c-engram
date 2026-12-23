@@ -85,7 +85,11 @@ def rescore_hits(
     scored: list[tuple[float, RecallHit]] = []
     for h in hits:
         sim = h.score / max_score
-        imp = float(h.memory.extra.get("importance", 0.0))
+        raw_imp = h.memory.extra.get("importance", 0.0)
+        try:
+            imp = float(raw_imp) if raw_imp is not None else 0.0
+        except (TypeError, ValueError):
+            imp = 0.0
         age_days = max(0.0, (now - h.memory.created_at) / 86400.0)
         decay = math.exp(-age_days / weights.half_life_days)
         final = weights.similarity * sim + weights.importance * imp + weights.recency * decay
