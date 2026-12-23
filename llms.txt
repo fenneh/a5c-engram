@@ -62,11 +62,11 @@ Methods:
 ## Embedders & Migration
 
 Built-in adapters (`a5c_engram.embed.*`):
-- `FastEmbedder(model_name="BAAI/bge-small-en-v1.5", dim=None)` — 384d local ONNX (default)
-- `OpenAIEmbedder(model="text-embedding-3-small", api_key=None, dim=None)` — 1536d (`OPENAI_API_KEY`)
-- `VoyageEmbedder(model="voyage-3", api_key=None, dim=None, input_type="document")` — 1024d (`VOYAGE_API_KEY`)
-- `BgeSmallEmbedder(model_name="BAAI/bge-small-en-v1.5")` — 384d (`sentence-transformers`)
-- `FakeEmbedder(dim=384)` — deterministic hash stub for tests
+- `FastEmbedder(model_name="BAAI/bge-small-en-v1.5", dim=None)` - 384d local ONNX (default)
+- `OpenAIEmbedder(model="text-embedding-3-small", api_key=None, dim=None)` - 1536d (`OPENAI_API_KEY`)
+- `VoyageEmbedder(model="voyage-3", api_key=None, dim=None, input_type="document")` - 1024d (`VOYAGE_API_KEY`)
+- `BgeSmallEmbedder(model_name="BAAI/bge-small-en-v1.5")` - 384d (`sentence-transformers`)
+- `FakeEmbedder(dim=384)` - deterministic hash stub for tests
 
 `default_embedder(kind=None)` reads `A5C_ENGRAM_EMBEDDER` (`fastembed`, `fake`, `openai`, `voyage`, `bge`); raises `ValueError` on unknown values.
 
@@ -92,28 +92,28 @@ Start: `a5c-engram` or `python -m a5c_engram.server` (default `http://127.0.0.1:
 UI routes at `/ui`, `/ui/p/{name}`, `/ui/p/{name}/m/{mem_id}`, `/ui/p/{name}/recall`, `/ui/p/{name}/sessions`.
 
 - `GET /api/profiles` -> `[{name, counts, last_ingested_at, total}]`
-- `POST /api/profiles/{name}/ingest` — body `{messages, session_id?, use_llm?}` -> `{committed: [Memory]}`
-- `POST /api/profiles/{name}/remember` — body `{content, type?, topic?, session_id?, expires_at?, extra?}` -> `Memory` (400 on validation error)
-- `POST /api/profiles/{name}/recall` — body `{query, k? (1..200), use_hyde?, synthesise?, weights?: {similarity, importance, recency, half_life_days}}` -> `{query, synthesis, hits, by_channel}`
-- `GET /api/profiles/{name}/memories` — query `type?`, `topic?`, `extra?` (JSON object), `include_expired?`, `limit?` (1..1000), `offset?` (>=0) -> `[Memory]` (400 on bad `type` or `extra`)
+- `POST /api/profiles/{name}/ingest` - body `{messages, session_id?, use_llm?}` -> `{committed: [Memory]}`
+- `POST /api/profiles/{name}/remember` - body `{content, type?, topic?, session_id?, expires_at?, extra?}` -> `Memory` (400 on validation error)
+- `POST /api/profiles/{name}/recall` - body `{query, k? (1..200), use_hyde?, synthesise?, weights?: {similarity, importance, recency, half_life_days}}` -> `{query, synthesis, hits, by_channel}`
+- `GET /api/profiles/{name}/memories` - query `type?`, `topic?`, `extra?` (JSON object), `include_expired?`, `limit?` (1..1000), `offset?` (>=0) -> `[Memory]` (400 on bad `type` or `extra`)
 - `GET /api/profiles/{name}/memories/{mem_id}` -> `{memory, chain}` (404 if missing or belongs to another profile)
 - `DELETE /api/profiles/{name}/memories/{mem_id}` -> `{forgot: mem_id}` (404 if missing or belongs to another profile)
 - `POST /api/profiles/{name}/prune` -> `{pruned: int}`
 
 ## Environment Variables
 
-- `A5C_ENGRAM_DB` — SQLite path (default `~/.a5c-engram/engram.db`)
-- `A5C_ENGRAM_EMBEDDER` — `fastembed` | `fake` | `openai` | `voyage` | `bge` (default `fastembed`)
-- `A5C_ENGRAM_HOST` — bind host (default `127.0.0.1`)
-- `A5C_ENGRAM_PORT` — bind port (default `8000`)
-- `A5C_ENGRAM_UI_WRITES` — set to `1` to enable Forget buttons in the HTML UI
-- `OPENAI_API_KEY`, `VOYAGE_API_KEY`, `ANTHROPIC_API_KEY` — optional provider keys
+- `A5C_ENGRAM_DB` - SQLite path (default `~/.a5c-engram/engram.db`)
+- `A5C_ENGRAM_EMBEDDER` - `fastembed` | `fake` | `openai` | `voyage` | `bge` (default `fastembed`)
+- `A5C_ENGRAM_HOST` - bind host (default `127.0.0.1`)
+- `A5C_ENGRAM_PORT` - bind port (default `8000`)
+- `A5C_ENGRAM_UI_WRITES` - set to `1` to enable Forget buttons in the HTML UI
+- `OPENAI_API_KEY`, `VOYAGE_API_KEY`, `ANTHROPIC_API_KEY` - optional provider keys
 
 ## Examples
 
-- `examples/quickstart.py` — offline tour with fakes
-- `examples/chatbot_demo.py` — conversation ingest + supersession + recall
-- `examples/real_llm_demo.py` — `AnthropicLLM` usage
-- `examples/real_embedder_demo.py` — embedder comparison
-- `examples/integrate_fastapi.py` — mounting `mount_ui()` in a custom FastAPI app
-- `examples/redis_stream_backfill.py` — backfilling from a Redis stream
+- `examples/quickstart.py` - offline tour with fakes
+- `examples/chatbot_demo.py` - conversation ingest + supersession + recall
+- `examples/real_llm_demo.py` - `AnthropicLLM` usage
+- `examples/real_embedder_demo.py` - embedder comparison
+- `examples/integrate_fastapi.py` - mounting `mount_ui()` in a custom FastAPI app
+- `examples/redis_stream_backfill.py` - backfilling from a Redis stream

@@ -74,7 +74,7 @@ scripts/               # Screenshot capture & manual real-embedder verification
 6. **JSON path escaping**:
    - `extra_filter` in `list_memories()` quotes keys as `$."<escaped>"` so keys containing `-`, `.`, or spaces work safely in SQLite JSON1.
 7. **Application-agnostic codebase**:
-   - Keep code, tests, examples, and docs generic—do not hardcode downstream consumer names or domain-specific strings.
+   - Keep code, tests, examples, and docs generic-do not hardcode downstream consumer names or domain-specific strings.
 
 ## Style & Conventions
 
